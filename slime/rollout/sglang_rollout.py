@@ -40,6 +40,18 @@ __all__ = ["generate_rollout", "get_model_url"]
 
 logger = logging.getLogger(__name__)
 
+
+def _assign_group_seeds(args: Namespace) -> bool:
+    """Keep Slime's legacy deterministic sampling outside GLM on-policy serving.
+
+    Numerically deterministic inference does not imply a per-prompt RNG reset.
+    An explicit sampling_seed supplied by the caller still passes through.
+    """
+    return getattr(args, "sglang_enable_deterministic_inference", False) and (
+        os.environ.get("GLM53_ZERO_MISMATCH") != "1"
+        or bool(getattr(args, "sglang_speculative_algorithm", None))
+    )
+
 _PROCESSOR_PROMPT_KEYS = {"input_ids", "attention_mask"}
 
 
@@ -116,7 +128,7 @@ class GenerateState(metaclass=SingletonMeta):
         if args.rollout_top_p != 1.0:
             self.sampling_params["custom_params"] = {"return_top_p_token_ids": True}
 
-        if getattr(args, "sglang_enable_deterministic_inference", False):
+        if _assign_group_seeds(args):
             sampling_seed_base = args.rollout_seed
             self.group_sampling_seeds = [sampling_seed_base + i for i in range(args.n_samples_per_prompt)]
 
@@ -479,7 +491,7 @@ async def generate_and_rm_group(
         if isinstance(sample, list):
             continue
         current_sampling_params = sampling_params.copy()
-        if getattr(args, "sglang_enable_deterministic_inference", False):
+        if _assign_group_seeds(args):
             seed = state.group_sampling_seeds[idx]
             current_sampling_params["sampling_seed"] = seed
         tasks[idx] = asyncio.create_task(generate_and_rm(args, sample, current_sampling_params, evaluation=evaluation))
@@ -781,9 +793,9 @@ async def eval_rollout_single_dataset(
             sample.metadata = dataset_cfg.inject_metadata(getattr(sample, "metadata", None))
             sample.custom_rm_path = dataset_cfg.custom_rm_path
             sample.generate_function_path = getattr(dataset_cfg, "custom_generate_function_path", None)
-            sampling_params = base_sampling_params
-            if getattr(args, "sglang_enable_deterministic_inference", False):
-                sampling_params = base_sampling_params.copy()
+            # generate() consumes each request's remaining token budget.
+            sampling_params = base_sampling_params.copy()
+            if _assign_group_seeds(args):
                 sampling_params["sampling_seed"] = args.rollout_seed + j
             tasks.append(
                 asyncio.create_task(

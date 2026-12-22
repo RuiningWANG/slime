@@ -44,6 +44,8 @@ class RMSNorm(nn.Module):
 
 
 class KimiDeltaAttention(nn.Module):
+    accepts_kda_checkpoint = True
+
     def __init__(self, config, hf_config, pg_collection=None, **kwargs):
         super().__init__()
         self.cp_group = pg_collection.cp if pg_collection is not None else None
@@ -94,7 +96,8 @@ class KimiDeltaAttention(nn.Module):
             from .zero_mismatch.kda_inputs import project_and_convolve
 
             qkv, gate, beta_logits, norm_gate = project_and_convolve(
-                self, x, cu, getattr(packed_seq_params, "cu_seqlens_q_cpu", None), cp_context
+                self, x, cu, getattr(packed_seq_params, "cu_seqlens_q_cpu", None), cp_context,
+                checkpoint=kwargs.get("kda_checkpoint"),
             )
             run_kda = shared_kda
         else:
@@ -133,7 +136,8 @@ class KimiDeltaAttention(nn.Module):
             cp_context=cp_context,
             **({"cu_seqlens_cpu": getattr(packed_seq_params, "cu_seqlens_q_cpu", None)}
                if accelerator.device_type() == "npu" else {}),
-            **({"raw_beta": beta_logits} if aligned_kda else {}),
+            **({"raw_beta": beta_logits, "kda_checkpoint": kwargs.get("kda_checkpoint")}
+               if aligned_kda else {}),
         )
         output_gate = norm_gate.reshape(-1, self.head_dim)
         output = self.o_norm(output.reshape(-1, self.head_dim), output_gate).reshape(
@@ -210,6 +214,8 @@ class PooledIndexer(nn.Module):
 
 
 class NopeDSAttention(nn.Module):
+    accepts_sfa_checkpoint = True
+
     def __init__(self, config, hf_config, pg_collection=None, **kwargs):
         super().__init__()
         self.cp_group = pg_collection.cp if pg_collection is not None else None
@@ -248,7 +254,25 @@ class NopeDSAttention(nn.Module):
             # Queries stay local; every rank needs all compressed keys/values.
             # The gather's backward reduce-scatters contributions to each KV owner.
             kv = gather_from_sequence_parallel_region(kv, group=self.cp_group)
-        indices = self.indexer(x, q_latent, packed_seq_params, self.cp_group)
+        # Reuse only inside this layer's own full checkpoint. The indexer is frozen
+        # and runs under no_grad. Keep the native differentiable attention below.
+        record = kwargs.get("sfa_checkpoint")
+        if not (record is not None and self.training and cp_size == 1
+                and q.device.type == "npu" and q.dtype == torch.bfloat16
+                and 0 < q.shape[0] <= 4096 and zero_mismatch_enabled()):
+            record = None
+        if record is not None:
+            signature = (id(self), id(packed_seq_params), tuple(q.shape), tuple(kv.shape), q.device, q.dtype)
+        if record is not None and torch.is_grad_enabled() and "indices" in record:
+            if signature != record["signature"]:
+                raise RuntimeError("SFA activation replay does not match the saved microbatch")
+            indices = record.pop("indices")
+        else:
+            indices = self.indexer(x, q_latent, packed_seq_params, self.cp_group)
+            if record is not None and not torch.is_grad_enabled():
+                if record or indices.requires_grad:
+                    raise RuntimeError("Invalid SFA index record")
+                record.update(signature=signature, indices=indices.detach())
         if q.device.type == "npu":
             from .ascendc_sparse_attention import sparse_attention
 
@@ -261,7 +285,7 @@ class NopeDSAttention(nn.Module):
                 out, _ = training_sparse_attention(
                     q, kv[:, None], indices, self.qk_dim**-0.5, packed_seq_params,
                     self.cp_group, self.indexer.topk + self.indexer.pool_size - 1,
-                    native=native_attention,
+                    native=native_attention, checkpoint=record,
                 )
             else:
                 out = sparse_attention(q, kv[:, None], indices, self.qk_dim**-0.5)

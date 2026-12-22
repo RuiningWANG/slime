@@ -41,7 +41,7 @@ def serving_sparse_forward(q, kv, indices, scaling, boundaries, index_width):
     return torch.cat(pieces, dim=0) if pieces else q.new_empty(q.shape)
 
 
-def training_sparse_attention(q, kv, indices, scaling, packed, cp_group, index_width, *, native):
+def training_sparse_attention(q, kv, indices, scaling, packed, cp_group, index_width, *, native, checkpoint=None):
     if (
         q.device.type != "npu" or q.dtype != torch.bfloat16
         or (cp_group is not None and cp_group.size() != 1)
@@ -51,7 +51,16 @@ def training_sparse_attention(q, kv, indices, scaling, packed, cp_group, index_w
     boundaries = _boundaries(
         cpu_bounds if cpu_bounds is not None else packed.cu_seqlens_q, q.shape[0],
     )
-    aligned = serving_sparse_forward(q, kv, indices, scaling, boundaries, index_width)
+    # Only the serving output is reusable. The original VJP still owns all
+    # native activations and gradients. The next BMM only reads this value.
+    if checkpoint is not None and torch.is_grad_enabled() and "aligned" in checkpoint:
+        if tuple(boundaries) != checkpoint["boundaries"]:
+            raise RuntimeError("Packed SFA sequence boundaries changed during replay")
+        aligned = checkpoint.pop("aligned")
+    else:
+        aligned = serving_sparse_forward(q, kv, indices, scaling, boundaries, index_width)
+        if checkpoint is not None and not torch.is_grad_enabled():
+            checkpoint.update(boundaries=tuple(boundaries), aligned=aligned.detach())
     if torch.is_grad_enabled() and (q.requires_grad or kv.requires_grad):
         original, auxiliary = native(q, kv, indices, scaling)
         return ServingValue.apply(original, aligned), auxiliary

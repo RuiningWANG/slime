@@ -455,6 +455,11 @@ def forward_only(
         }
         if batch["multimodal_train_inputs"] is not None:
             forward_kwargs.update(batch["multimodal_train_inputs"])
+            forward_kwargs["multimodal_prompt_lengths"] = tuple(
+                total - response for total, response in zip(
+                    batch["total_lengths"], batch["response_lengths"], strict=True
+                )
+            )
         output_tensor = model(**forward_kwargs)
 
         output_kwargs = {
@@ -657,6 +662,11 @@ def train_one_step(
 
             if batch["multimodal_train_inputs"] is not None:
                 forward_kwargs.update(batch["multimodal_train_inputs"])
+                forward_kwargs["multimodal_prompt_lengths"] = tuple(
+                    total - response for total, response in zip(
+                        batch["total_lengths"], batch["response_lengths"], strict=True
+                    )
+                )
 
             if args.enable_mtp_training:
                 forward_kwargs["mtp_kwargs"] = {"mtp_labels": batch["tokens"]}

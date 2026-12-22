@@ -54,11 +54,17 @@ def save_checkpoint(args, rollout_id, actor_model, critic_model, rollout_manager
     force_sync = straw_checkpoint or recoverable or args.release_train or rollout_id == args.num_rollout - 1
     if straw_checkpoint and (Path(args.save) / "rollout" / f"committed_{rollout_id}.json").exists():
         raise FileExistsError("Refusing to overwrite a committed straw checkpoint")
+    # Prepare the matching cursor before Megatron publishes its native tracker
+    # and prunes the previous checkpoint. An unpublished cursor is harmless.
+    cursor_before_model = args.rollout_data_transport == "object-store"
+    if cursor_before_model:
+        ray.get(rollout_manager.save.remote(rollout_id))
     if actor_trains:
         actor_model.save_model(rollout_id, force_sync=force_sync)
     if args.use_critic:
         critic_model.save_model(rollout_id, force_sync=force_sync)
-    ray.get(rollout_manager.save.remote(rollout_id))
+    if not cursor_before_model:
+        ray.get(rollout_manager.save.remote(rollout_id))
     if straw_checkpoint:
         # Failed saves raise above; publish only after all saves return.
         model_args = [actor_model.args]

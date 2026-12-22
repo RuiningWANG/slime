@@ -25,6 +25,15 @@ class Glm5NextSpecProvider(TESpecProvider):
 
 
 class Glm5NextLayer(TransformerLayer):
+    @property
+    def accepts_checkpoint_values(self):
+        # Each eligible sublayer receives independent, step-local storage.
+        return self.training and (
+            getattr(self.mlp, "accepts_checkpoint_values", False)
+            or getattr(self.self_attention, "accepts_kda_checkpoint", False)
+            or getattr(self.self_attention, "accepts_sfa_checkpoint", False)
+        )
+
     def __init__(self, *args, hf_config, **kwargs):
         super().__init__(*args, **kwargs)
         self.hf_config = hf_config
@@ -90,8 +99,25 @@ class Glm5NextLayer(TransformerLayer):
                 config.hc_sinkhorn_iters,
             )
             x = norm(x)
+            saved = kwargs.get("checkpoint_values")
             if kind == "attn":
-                output, bias = module(x, packed_seq_params=packed_seq_params)
+                if (saved is not None and getattr(module, "accepts_kda_checkpoint", False)
+                        and not self.config.hidden_dropout and not self.config.attention_dropout):
+                    output, bias = module(
+                        x, packed_seq_params=packed_seq_params,
+                        kda_checkpoint=saved.setdefault("kda", {}),
+                    )
+                elif (saved is not None and getattr(module, "accepts_sfa_checkpoint", False)
+                        and not self.config.hidden_dropout and not self.config.attention_dropout
+                        and zero_mismatch_enabled()):
+                    output, bias = module(
+                        x, packed_seq_params=packed_seq_params,
+                        sfa_checkpoint=saved.setdefault("sfa", {}),
+                    )
+                else:
+                    output, bias = module(x, packed_seq_params=packed_seq_params)
+            elif saved is not None and getattr(module, "accepts_checkpoint_values", False):
+                output, bias = module(x, padding_mask=padding_mask, checkpoint_values=saved.setdefault("moe", {}))
             else:
                 output, bias = module(x, padding_mask=padding_mask)
             if bias is not None:

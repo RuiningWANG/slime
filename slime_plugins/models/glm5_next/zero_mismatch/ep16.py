@@ -22,6 +22,18 @@ def stacked_local_weights(linear, local_experts, dtype):
     return result
 
 
+@torch.no_grad()
+def prepare_serving_weights(layer, dtype):
+    """Materialize the two expert stacks once per forward, outside the chunk loop."""
+    from .ep16_local import LocalExpertWeights
+    experts = layer.experts
+    count = layer.num_local_experts
+    return LocalExpertWeights(
+        stacked_local_weights(experts.linear_fc1, count, dtype),
+        stacked_local_weights(experts.linear_fc2, count, dtype),
+    )
+
+
 def gather_train_tokens(hidden, group):
     """Gather the per-rank packed rows and return the rank splits."""
     local_count = torch.tensor([hidden.shape[0]],dtype=torch.int64,device=hidden.device)
@@ -41,8 +53,8 @@ def gather_train_tokens(hidden, group):
 
 
 @torch.no_grad()
-def serving_forward_ep16(layer, hidden_states):
-    from .ep16_local import LocalExpertWeights, local_contribution, local_routed, local_shared, reduce_token_partials
+def serving_forward_ep16(layer, hidden_states, *, packed_weights=None, equal_chunks=False):
+    from .ep16_local import local_contribution, local_routed, local_shared, reduce_token_partials
 
     cfg = layer.config
     group = layer.ep_group
@@ -58,7 +70,16 @@ def serving_forward_ep16(layer, hidden_states):
         raise RuntimeError('Expected the full GLM-5.3 sigmoid TopK 8 gate')
 
     local = hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous()
-    x, counts = gather_train_tokens(local,group)
+    if equal_chunks:
+        # _aligned_moe_forward has already all-reduced MAX and padded EVERY
+        # EP rank to that extent, including on the (possibly short) last block.
+        # Preserve those padded rows, as the original gather did.
+        rows = local.shape[0]
+        counts = [rows] * group.size()
+        x = local.new_empty((rows * group.size(), local.shape[-1]))
+        dist.all_gather_into_tensor(x, local, group=group)
+    else:
+        x, counts = gather_train_tokens(local,group)
     if x.shape[0]==0:
         return hidden_states
 
@@ -67,10 +88,8 @@ def serving_forward_ep16(layer, hidden_states):
         logits,k=cfg.moe_router_topk,bias=layer.router.expert_bias.float(),
         k_group=1,group_count=1,group_select_mode=1,renorm=True,norm_type=1,
         routed_scaling_factor=1.0,eps=1e-20)
-    experts = layer.experts
-    weights = LocalExpertWeights(
-        stacked_local_weights(experts.linear_fc1,count,x.dtype),
-        stacked_local_weights(experts.linear_fc2,count,x.dtype))
+    weights = (packed_weights if packed_weights is not None
+               else prepare_serving_weights(layer, x.dtype))
     routed = local_routed(x,ids,probs,weights,ep_rank=rank,limit=cfg.activation_func_clamp_value)
 
     if os.environ.get("SGLANG_SHARED_EXPERT_TP1", "0") == "1":

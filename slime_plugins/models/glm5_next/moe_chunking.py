@@ -162,7 +162,7 @@ def install_moe_chunking(module, dispatch_chunk=0, expert_chunk=0):
     module.experts.forward = MethodType(_expert_forward, module.experts)
 
 
-def _aligned_moe_forward(self, hidden_states, intermediate_tensors=None, padding_mask=None):
+def _aligned_moe_forward(self, hidden_states, intermediate_tensors=None, padding_mask=None, checkpoint_values=None):
     size = self._glm53_dispatch_chunk
     if not size:
         return self._native_chunk_forward(hidden_states, intermediate_tensors, padding_mask)
@@ -183,6 +183,34 @@ def _aligned_moe_forward(self, hidden_states, intermediate_tensors=None, padding
     if padded_length > length and mask is not None:
         mask = F.pad(mask, (0, padded_length - length), value=False)
     outputs = []
+    fast = (
+        x.device.type == "npu" and x.dtype == torch.bfloat16
+        and routes is None and not getattr(self.config, "moe_input_jitter_eps", None)
+        and not getattr(self.config, "moe_router_force_load_balancing", False)
+        and os.environ.get("ENABLE_ROUTING_REPLAY", "0") != "1"
+    )
+    can_reuse = (
+        fast and checkpoint_values is not None and self.training
+        and not getattr(self.config, "moe_router_force_biased", None)
+        and not getattr(self.config, "moe_enable_routing_replay", False)
+        and not getattr(self.config, "moe_routing_trace_path", None)
+        and not getattr(self.config, "moe_router_quantile_balancing_ema", 0)
+        and not getattr(self.config, "hidden_dropout", 0)
+        and not getattr(self.config, "attention_dropout", 0)
+    )
+    saving = can_reuse and not torch.is_grad_enabled()
+    replaying = can_reuse and torch.is_grad_enabled()
+    if saving:
+        if checkpoint_values:
+            raise RuntimeError("Duplicate MoE checkpoint forward")
+        checkpoint_values["signature"] = (id(self), length, padded_length, size, x.device, x.dtype)
+    if replaying:
+        signature = (id(self), length, padded_length, size, x.device, x.dtype)
+        if checkpoint_values.get("signature") != signature:
+            raise RuntimeError("MoE replay metadata mismatch")
+    if fast and not replaying:
+        from .zero_mismatch.ep16 import prepare_serving_weights
+        weights = prepare_serving_weights(self, x.dtype)
     for start in range(0, padded_length, size):
         end = min(start + size, padded_length)
         chunk_routes = None if routes is None else routes[start:end]
@@ -195,7 +223,55 @@ def _aligned_moe_forward(self, hidden_states, intermediate_tensors=None, padding
                 raise ValueError("Chunked GLM MoE requires bias-free experts")
             return output
 
-        outputs.append(_checkpoint(run, x[start:end]))
+        if fast:
+            part = x[start:end]
+            # Never reuse native results, the mutable dispatcher, or a KDA tensor.
+            # The serving tensor is read-only. torch.cat below owns the layer output.
+            if replaying:
+                aligned = checkpoint_values[start]
+                if aligned.shape != part.shape or aligned.dtype != part.dtype or aligned.requires_grad:
+                    raise RuntimeError("Invalid BF16 MoE checkpoint value")
+            else:
+                aligned = serving_forward_ep16(self, part, packed_weights=weights, equal_chunks=True)
+                if saving:
+                    checkpoint_values[start] = aligned.detach()
+
+            # During the no-grad half of a single-layer checkpoint, preserve
+            # first-chunk initialization and routing. The remaining dispatch,
+            # expert GEMM and combine outputs have no consumer in this pass.
+            # The full native, differentiable path still runs for every chunk.
+            if (saving and start > 0 and size == 512 and padded_length <= 4096
+                    and self.config.moe_router_topk == 8 and self.config.num_moe_experts == 288
+                    and self.config.recompute_granularity == "full"
+                    and not self.config.moe_shared_expert_overlap
+                    and self.config.moe_router_force_biased is None):
+                native_mask = None if chunk_mask is None else chunk_mask.transpose(0, 1).bool()
+                self.route(part, native_mask)
+                outputs.append(aligned)
+                continue
+
+            def native_with_value(value, keep=aligned, mask=chunk_mask):
+                native, bias = super(AlignedMoELayer, self).forward(value, None, mask)
+                if bias is not None:
+                    raise ValueError("Aligned MoE requires bias-free experts")
+                return ServingValue.apply(native, keep) if native.requires_grad else keep
+
+            # During a single-layer checkpoint replay, autograd immediately
+            # consumes this layer. Preserve native tensors across its bounded
+            # dispatch chunks, without retaining them across microbatches.
+            # This removes the nested replay of the same native forward.
+            bounded_replay = (
+                replaying and size == 512 and 0 < padded_length <= 4096
+                and part.shape[-1] == 4096 and self.config.moe_router_topk == 8
+                and self.config.num_moe_experts == 288
+                and getattr(self.config, "recompute_granularity", None) == "full"
+            )
+            if bounded_replay:
+                outputs.append(native_with_value(part))
+            else:
+                outputs.append(_checkpoint(native_with_value, part))
+        else:
+            outputs.append(_checkpoint(run, x[start:end]))
     return torch.cat(outputs, dim=0)[:length].reshape(shape), None
 
 
@@ -253,6 +329,8 @@ class ChunkedTEGroupedMLP(TEGroupedMLP):
 
 
 class AlignedMoELayer(MoELayer):
+    accepts_checkpoint_values = True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._glm53_dispatch_chunk = int(os.environ.get("GLM53_MOE_DISPATCH_CHUNK_SIZE", "0"))
@@ -283,8 +361,8 @@ class AlignedMoELayer(MoELayer):
             raise RuntimeError("Aligned MoE requires bias-free experts")
         return (ServingValue.apply(native, serving) if native.requires_grad else serving), None
 
-    def forward(self, hidden_states, intermediate_tensors=None, padding_mask=None):
-        return _aligned_moe_forward(self, hidden_states, intermediate_tensors, padding_mask)
+    def forward(self, hidden_states, intermediate_tensors=None, padding_mask=None, *, checkpoint_values=None):
+        return _aligned_moe_forward(self, hidden_states, intermediate_tensors, padding_mask, checkpoint_values)
 
 
 def aligned_moe_builder(builder):

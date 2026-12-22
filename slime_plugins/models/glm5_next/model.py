@@ -11,6 +11,20 @@ from .glm5_next import get_glm5_next_spec
 from .vision import Glm5NextVisionModel
 
 
+def _visual_prompt_mask(full_input_ids, packed_seq_params, prompt_lengths):
+    """Identify only dataset prompt positions, excluding sampled response tokens."""
+    offsets = packed_seq_params.cu_seqlens_q_cpu
+    if offsets is None or len(offsets) < len(prompt_lengths) + 1:
+        raise ValueError("Visual prompt mask requires packed CPU sequence offsets")
+    mask = torch.zeros_like(full_input_ids[0], dtype=torch.bool)
+    for i, length in enumerate(prompt_lengths):
+        start, end = offsets[i], offsets[i + 1]
+        if length < 0 or length > end - start:
+            raise ValueError("Prompt length exceeds its packed sequence")
+        mask[start : start + length] = True
+    return mask
+
+
 class Glm5NextModel(MegatronModule):
     def __init__(self, config, spec, hf_config, args, *, pre_process, post_process, vp_stage):
         super().__init__(config=config)
@@ -65,6 +79,7 @@ class Glm5NextModel(MegatronModule):
         pixel_values_videos=None,
         image_grid_thw=None,
         video_grid_thw=None,
+        multimodal_prompt_lengths=None,
         **kwargs,
     ):
         if packed_seq_params is None:
@@ -81,6 +96,11 @@ class Glm5NextModel(MegatronModule):
                         input_ids.t().contiguous(), group=cp_group
                     ).t()
                     local_start = cp_group.rank() * input_ids.numel()
+            visual_prompt_mask = None
+            if (pixel_values is not None or pixel_values_videos is not None) and multimodal_prompt_lengths is not None:
+                visual_prompt_mask = _visual_prompt_mask(
+                    full_input_ids, packed_seq_params, multimodal_prompt_lengths
+                )
             for values, grids, token in (
                 (pixel_values, image_grid_thw, self.image_token_id),
                 (pixel_values_videos, video_grid_thw, self.video_token_id),
@@ -92,6 +112,10 @@ class Glm5NextModel(MegatronModule):
                 features = self.model.visual(values.to(decoder_input.dtype), grid_thw=grids).pooler_output
                 mask = input_ids.transpose(0, 1) == token
                 full_mask = full_input_ids[0] == token
+                if visual_prompt_mask is not None:
+                    full_mask = full_mask & visual_prompt_mask
+                    local_mask = full_mask[local_start : local_start + input_ids.numel()]
+                    mask = local_mask.reshape_as(mask)
                 if full_mask.sum().item() != features.shape[0]:
                     raise ValueError(
                         f"GLM5-next image token/features mismatch: {full_mask.sum().item()} vs {features.shape[0]}"
